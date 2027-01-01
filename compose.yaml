@@ -1,0 +1,12 @@
+name: restaurant-backend-demos
+
+include:
+  - path:
+      - ./booking-api/docker-compose.yml
+      - ./booking-api/docker/portfolio.yaml
+  - path:
+      - ./search-api/docker-compose.yml
+      - ./search-api/docker/portfolio.yaml
+  - path:
+      - ./events-api/docker-compose.yml
+      - ./events-api/docker/portfolio.yaml

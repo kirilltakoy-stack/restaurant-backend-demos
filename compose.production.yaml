@@ -1,0 +1,489 @@
+# Запускайте через команды make production-*: они задают отдельное имя проекта и каталог секретов.
+name: portfolio-production
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-service: &service
+  logging: *logging
+  restart: unless-stopped
+
+# Одноразовые задачи. Повторный запуск не меняет готовые данные.
+x-task: &task
+  logging: *logging
+  restart: "no"
+  init: true
+  pull_policy: never
+
+# Во время старта проверяем часто, потом реже.
+x-healthcheck: &healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 60s
+  start_interval: 1s
+
+x-fpm-healthcheck: &fpm-healthcheck
+  <<: *healthcheck
+  test: ["CMD-SHELL", "SCRIPT_NAME=/ping SCRIPT_FILENAME=/ping REQUEST_METHOD=GET cgi-fcgi -bind -connect 127.0.0.1:9000 | grep -q pong"]
+
+x-nginx-healthcheck: &nginx-healthcheck
+  <<: *healthcheck
+  test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/doc"]
+
+x-booking-database: &booking-database
+  PGHOST: booking-db
+  PGDATABASE: booking
+  PGUSER: booking_app
+  PGPASSWORD_FILE: /run/secrets/booking_app_password
+  PGCONNECT_TIMEOUT: "2"
+  PGOPTIONS: "-c lock_timeout=2s -c statement_timeout=4s"
+
+x-search: &search
+  MEILI_URL: http://meilisearch:7700
+  SEARCH_KEY_FILE: /keys/read
+  MENU_INDEX: menu
+
+x-events-database: &events-database
+  PGHOST: events-db
+  PGDATABASE: events
+  PGUSER: events_app
+  PGPASSWORD_FILE: /run/secrets/events_app_password
+  PGCONNECT_TIMEOUT: "2"
+  PGOPTIONS: "-c lock_timeout=2s -c statement_timeout=4s"
+
+x-events-broker: &events-broker
+  RABBITMQ_HOST: events-rabbitmq
+  RABBITMQ_USER: events_app
+  RABBITMQ_PASSWORD_FILE: /run/secrets/events_rabbitmq_password
+
+x-events-worker: &events-worker
+  <<: *service
+  image: &events-image portfolio-production/events-app:${PRODUCTION_VERSION:-local}
+  pull_policy: never
+  init: true
+  # Образ PHP-FPM останавливают через SIGQUIT, а обработчики ждут SIGTERM.
+  stop_signal: SIGTERM
+  stop_grace_period: 15s
+  networks: [events-private]
+  depends_on:
+    events-migrate:
+      condition: service_completed_successfully
+    events-rabbitmq:
+      condition: service_healthy
+  secrets: [events_app_password, events_rabbitmq_password]
+
+# Раз в час удаляет устаревшие демоданные. Запускается только с профилем: COMPOSE_PROFILES=cleanup make production-up.
+# После ошибки повторяет через 5 минут: незаконченная порция откатывается, и следующая попытка возьмёт её снова.
+x-cleanup: &cleanup
+  <<: *service
+  profiles: [cleanup]
+  pull_policy: never
+  init: true
+  # Образ PostgreSQL останавливают через SIGINT, но оболочка на него не завершится.
+  stop_signal: SIGTERM
+  user: postgres
+  command:
+    - sh
+    - -c
+    - |
+      export PGPASSWORD="$$(cat "$$PGPASSWORD_FILE")"
+      while :; do
+          if psql -X -q -v ON_ERROR_STOP=1 -f /cleanup.sql; then touch /tmp/cleaned; sleep 3600; else sleep 300; fi
+      done
+  healthcheck:
+    <<: *healthcheck
+    # Последняя успешная очистка была не раньше двух часов назад.
+    test: ["CMD-SHELL", "find /tmp/cleaned -mmin -130 | grep -q ."]
+
+# Подтверждает только соединение с брокером, но не обработку сообщений: её должен проверять мониторинг очередей.
+# Если обработчик завис, брокер не получит heartbeat и закроет соединение. 1628 — порт 5672, 01 — ESTABLISHED.
+x-consumer-healthcheck: &consumer-healthcheck
+  <<: *healthcheck
+  test: ["CMD", "grep", "-q", ":1628 01 ", "/proc/net/tcp"]
+
+services:
+  # Единственный сервис с опубликованным портом.
+  nginx:
+    <<: *service
+    image: portfolio-production/nginx:${PRODUCTION_VERSION:-local}
+    build:
+      context: ./booking-api
+      dockerfile: docker/production/Dockerfile
+      target: nginx
+      additional_contexts:
+        public-nginx: ./docker/production/nginx
+        site: ./portfolio-web
+    networks: [public, web]
+    # Адрес PHP-FPM Nginx узнаёт при старте, поэтому вместе с FPM перезапускается и он.
+    depends_on:
+      booking-fpm:
+        condition: service_healthy
+        restart: true
+    ports:
+      - "127.0.0.1:${PRODUCTION_PORT:-8770}:80"
+    environment:
+      # Адрес или подсеть внешнего прокси. Без него X-Forwarded-For не учитывается.
+      TRUSTED_PROXY: "${PRODUCTION_TRUSTED_PROXY:-unix:}"
+    healthcheck:
+      <<: *healthcheck
+      # Страница не расходует пределы запросов. Готовность приложений проверяют их собственные сервисы.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/index.html"]
+
+  booking-fpm:
+    <<: *service
+    image: &booking-image portfolio-production/booking-app:${PRODUCTION_VERSION:-local}
+    build:
+      context: ./booking-api
+      dockerfile: docker/production/Dockerfile
+      target: app
+    stop_grace_period: 15s
+    networks:
+      web:
+        # Это имя записано в общей конфигурации Nginx.
+        aliases: [php-fpm]
+      booking-private:
+    depends_on:
+      booking-migrate:
+        condition: service_completed_successfully
+    secrets: [booking_app_password]
+    environment:
+      <<: *booking-database
+      PGAPPNAME: booking-api
+    healthcheck: *fpm-healthcheck
+
+  booking-migrate:
+    <<: *task
+    image: *booking-image
+    networks: [booking-private]
+    depends_on:
+      booking-db:
+        condition: service_healthy
+    secrets: [booking_migrator_password]
+    environment:
+      <<: *booking-database
+      PGAPPNAME: booking-migrations
+      PGUSER: booking_migrator
+      PGPASSWORD_FILE: /run/secrets/booking_migrator_password
+      # Миграции выполняются без лимитов приложения.
+      PGOPTIONS: ""
+    command: ["php", "bin/console.php", "migrations:migrate", "--no-interaction"]
+
+  booking-db:
+    <<: *service
+    image: portfolio-production/booking-db:${PRODUCTION_VERSION:-local}
+    build:
+      context: ./booking-api
+      dockerfile: docker/production/Dockerfile
+      target: database
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/pg_hba.conf", "-c", "log_min_duration_statement=500ms", "-c", "log_lock_waits=on", "-c", "log_parameter_max_length=0"]
+    stop_grace_period: 60s
+    networks: [booking-private]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: booking
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=peer"
+    secrets:
+      - source: booking_postgres_password
+        target: postgres_password
+      - source: booking_migrator_password
+        target: migrator_password
+      - source: booking_app_password
+        target: app_password
+      - source: booking_cleaner_password
+        target: cleaner_password
+    healthcheck:
+      <<: *healthcheck
+      # Сервер первичной настройки слушает только сокет, поэтому проверка по TCP дожидается настоящего.
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$(cat /run/secrets/app_password)"
+          psql -X -w -h 127.0.0.1 -U booking_app -d "$$POSTGRES_DB" -c 'SELECT 1' >/dev/null
+    volumes:
+      - pgdata_secure:/var/lib/postgresql/data
+
+  booking-cleanup:
+    <<: *cleanup
+    image: portfolio-production/booking-db:${PRODUCTION_VERSION:-local}
+    networks: [booking-private]
+    depends_on:
+      booking-migrate:
+        condition: service_completed_successfully
+    secrets: [booking_cleaner_password]
+    environment:
+      <<: *booking-database
+      PGAPPNAME: booking-cleanup
+      PGUSER: booking_cleaner
+      PGPASSWORD_FILE: /run/secrets/booking_cleaner_password
+      PGOPTIONS: "-c lock_timeout=2s -c transaction_timeout=60s"
+
+  search-nginx:
+    <<: *service
+    image: portfolio-production/search-nginx:${PRODUCTION_VERSION:-local}
+    build:
+      context: ./search-api
+      dockerfile: docker/production/Dockerfile
+      target: nginx
+    networks: [web]
+    depends_on:
+      search-fpm:
+        condition: service_healthy
+        restart: true
+    healthcheck: *nginx-healthcheck
+
+  search-fpm:
+    <<: *service
+    image: &search-image portfolio-production/search-app:${PRODUCTION_VERSION:-local}
+    build:
+      context: ./search-api
+      dockerfile: docker/production/Dockerfile
+      target: app
+      additional_contexts:
+        site: ./portfolio-web
+    stop_grace_period: 15s
+    networks: [web, search-private]
+    depends_on:
+      search-index:
+        condition: service_completed_successfully
+    environment: *search
+    volumes:
+      - type: volume
+        source: search_keys
+        target: /keys
+        read_only: true
+        volume:
+          nocopy: true
+    healthcheck: *fpm-healthcheck
+
+  # Выпускает ключ только для поиска и загружает меню из образа.
+  search-index:
+    <<: *task
+    image: *search-image
+    networks: [search-private]
+    depends_on:
+      meilisearch:
+        condition: service_healthy
+    secrets: [search_master]
+    environment:
+      <<: *search
+      MENU_FILE: /data/menu.json
+    command: ["php", "bin/console.php", "menu:index"]
+    volumes:
+      - search_keys:/keys
+
+  meilisearch:
+    <<: *service
+    image: getmeili/meilisearch:v1.16.0
+    stop_grace_period: 30s
+    networks: [search-private]
+    environment:
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+    secrets: [search_master]
+    command: ["/bin/sh", "-ec", 'export MEILI_MASTER_KEY="$$(cat /run/secrets/search_master)" && exec /bin/meilisearch']
+    volumes:
+      - search_data:/meili_data
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7700/health"]
+
+  events-nginx:
+    <<: *service
+    image: portfolio-production/events-nginx:${PRODUCTION_VERSION:-local}
+    build:
+      context: ./events-api
+      dockerfile: docker/production/Dockerfile
+      target: nginx
+    networks: [web]
+    depends_on:
+      events-fpm:
+        condition: service_healthy
+        restart: true
+    healthcheck: *nginx-healthcheck
+
+  events-fpm:
+    <<: *service
+    image: *events-image
+    build:
+      context: ./events-api
+      dockerfile: docker/production/Dockerfile
+      target: app
+    stop_grace_period: 15s
+    networks: [web, events-private]
+    depends_on:
+      events-migrate:
+        condition: service_completed_successfully
+      events-rabbitmq:
+        condition: service_healthy
+    secrets: [events_app_password, events_rabbitmq_password]
+    environment:
+      <<: [*events-database, *events-broker]
+      PGAPPNAME: events-api
+    healthcheck: *fpm-healthcheck
+
+  events-migrate:
+    <<: *task
+    image: *events-image
+    networks: [events-private]
+    depends_on:
+      events-db:
+        condition: service_healthy
+    secrets: [events_migrator_password]
+    environment:
+      <<: *events-database
+      PGAPPNAME: events-migrations
+      PGUSER: events_migrator
+      PGPASSWORD_FILE: /run/secrets/events_migrator_password
+      # Миграции выполняются без лимитов приложения.
+      PGOPTIONS: ""
+    command: ["php", "bin/console.php", "migrations:migrate", "--no-interaction"]
+
+  events-consumer:
+    <<: *events-worker
+    environment:
+      <<: [*events-database, *events-broker]
+      PGAPPNAME: events-consumer
+    command: ["php", "bin/console.php", "payments:consume"]
+    healthcheck: *consumer-healthcheck
+
+  events-loyalty:
+    <<: *events-worker
+    environment:
+      <<: [*events-database, *events-broker]
+      PGAPPNAME: events-loyalty
+    command: ["php", "bin/console.php", "loyalty:consume"]
+    healthcheck: *consumer-healthcheck
+
+  events-dead-letters:
+    <<: *events-worker
+    environment:
+      <<: [*events-database, *events-broker]
+      PGAPPNAME: events-dead-letters
+    command: ["php", "bin/console.php", "demo:record-dead-letters"]
+    healthcheck: *consumer-healthcheck
+
+  events-outbox:
+    <<: *events-worker
+    environment:
+      <<: [*events-database, *events-broker]
+      PGAPPNAME: events-outbox
+    command: ["php", "bin/console.php", "outbox:send"]
+    # К брокеру издатель подключается только на время отправки, поэтому проверяем соединение с PostgreSQL: 1538 — порт 5432.
+    # Отправку событий это не подтверждает: за ней должен следить мониторинг возраста записей в outbox.
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "grep", "-q", ":1538 01 ", "/proc/net/tcp"]
+
+  events-db:
+    <<: *service
+    image: portfolio-production/events-db:${PRODUCTION_VERSION:-local}
+    build:
+      context: ./events-api
+      dockerfile: docker/production/Dockerfile
+      target: database
+    stop_grace_period: 60s
+    networks: [events-private]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: events
+      POSTGRES_PASSWORD_FILE: /run/secrets/events_postgres_password
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=peer"
+    secrets: [events_postgres_password, events_migrator_password, events_app_password, events_cleaner_password]
+    healthcheck:
+      <<: *healthcheck
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$(cat /run/secrets/events_app_password)"
+          psql -X -w -h 127.0.0.1 -U events_app -d "$$POSTGRES_DB" -c 'SELECT 1' >/dev/null
+    volumes:
+      - events_pgdata:/var/lib/postgresql/data
+
+  events-cleanup:
+    <<: *cleanup
+    image: portfolio-production/events-db:${PRODUCTION_VERSION:-local}
+    networks: [events-private]
+    depends_on:
+      events-migrate:
+        condition: service_completed_successfully
+    secrets: [events_cleaner_password]
+    environment:
+      <<: *events-database
+      PGAPPNAME: events-cleanup
+      PGUSER: events_cleaner
+      PGPASSWORD_FILE: /run/secrets/events_cleaner_password
+      PGOPTIONS: "-c lock_timeout=2s -c transaction_timeout=60s"
+
+  events-rabbitmq:
+    <<: *service
+    image: portfolio-production/events-rabbitmq:${PRODUCTION_VERSION:-local}
+    build:
+      context: ./events-api
+      dockerfile: docker/production/Dockerfile
+      target: broker
+    # Имя узла входит в путь к данным, поэтому оно должно быть постоянным.
+    hostname: events-rabbitmq
+    stop_grace_period: 60s
+    networks: [events-private]
+    secrets: [events_rabbitmq_password]
+    healthcheck:
+      <<: *healthcheck
+      # Порт открывается после импорта топологии, но чуть раньше, чем рабочие очереди выберут лидера и начнут принимать сообщения.
+      test:
+        - CMD-SHELL
+        - >-
+          rabbitmq-diagnostics -q check_port_connectivity
+          && rabbitmq-diagnostics -q check_for_quorum_queues_without_an_elected_leader --vhost / '^(payments|loyalty)$$'
+      timeout: 10s
+      start_interval: 3s
+    volumes:
+      - events_rabbitmq:/var/lib/rabbitmq
+
+networks:
+  # Нужна только для публикации порта. У остальных сервисов выхода в интернет нет.
+  public:
+  web:
+    internal: true
+  booking-private:
+    internal: true
+  search-private:
+    internal: true
+  events-private:
+    internal: true
+
+# По именам томов скрипты секретов проверяют, что данные уже созданы с другими паролями.
+volumes:
+  pgdata_secure:
+  search_data:
+  search_keys:
+  events_pgdata:
+  events_rabbitmq:
+
+secrets:
+  booking_postgres_password:
+    file: ${PRODUCTION_SECRETS_DIR:?Use make production-init}/booking/postgres_password
+  booking_migrator_password:
+    file: ${PRODUCTION_SECRETS_DIR}/booking/migrator_password
+  booking_app_password:
+    file: ${PRODUCTION_SECRETS_DIR}/booking/app_password
+  booking_cleaner_password:
+    file: ${PRODUCTION_SECRETS_DIR}/booking/cleaner_password
+  search_master:
+    file: ${PRODUCTION_SECRETS_DIR}/search/master
+  events_postgres_password:
+    file: ${PRODUCTION_SECRETS_DIR}/events/postgres_password
+  events_migrator_password:
+    file: ${PRODUCTION_SECRETS_DIR}/events/migrator_password
+  events_app_password:
+    file: ${PRODUCTION_SECRETS_DIR}/events/app_password
+  events_cleaner_password:
+    file: ${PRODUCTION_SECRETS_DIR}/events/cleaner_password
+  events_rabbitmq_password:
+    file: ${PRODUCTION_SECRETS_DIR}/events/rabbitmq_password

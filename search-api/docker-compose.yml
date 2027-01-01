@@ -1,0 +1,130 @@
+name: portfolio-search
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-php: &php
+  PHP_VERSION: "8.5.14"
+  ALPINE_VERSION: "3.25"
+
+x-search: &settings
+  MEILI_URL: http://meilisearch:7700
+  SEARCH_KEY_FILE: /keys/read
+  MENU_INDEX: menu
+
+services:
+  meilisearch:
+    image: getmeili/meilisearch:v1.16.0
+    networks: [search-private]
+    logging: *logging
+    environment:
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+    secrets: [search_master]
+    command: ["/bin/sh", "-ec", 'export MEILI_MASTER_KEY="$$(cat /run/secrets/search_master)" && exec /bin/meilisearch']
+    volumes:
+      - search_data:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7700/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  search-cli:
+    image: &cli-image ${COMPOSE_PROJECT_NAME}-search-cli
+    pull_policy: never
+    build:
+      context: docker
+      dockerfile: development/php-cli/Dockerfile
+      args: *php
+    init: true
+    logging: *logging
+    networks: [default, search-private]
+    depends_on:
+      meilisearch:
+        condition: service_healthy
+    environment:
+      <<: *settings
+      MENU_FILE: /data/menu.json
+    secrets: [search_master]
+    volumes:
+      - ./:/app
+      - ../portfolio-web/menu.json:/data/menu.json:ro
+      - search_keys:/keys
+    command: ["sh", "docker/development/php-cli/init.sh"]
+
+  # Постоянный контейнер для проверок и консольных команд.
+  search-tools:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    logging: *logging
+    networks: [default, search-private]
+    depends_on:
+      search-cli:
+        condition: service_completed_successfully
+    environment:
+      <<: *settings
+      SEARCH_BASE_URL: http://search-nginx
+      MENU_FILE: /data/menu.json
+    secrets: [search_master]
+    volumes:
+      - ./:/app
+      # Каталог, а не файл: редактор может заменить файл новым, и контейнер продолжил бы видеть прежнее меню.
+      - ../portfolio-web:/data:ro
+      - search_keys:/keys
+    command: ["sleep", "infinity"]
+
+  search-fpm:
+    build:
+      context: docker
+      dockerfile: development/php-fpm/Dockerfile
+      args: *php
+    logging: *logging
+    networks: [default, search-private]
+    depends_on:
+      search-cli:
+        condition: service_completed_successfully
+    environment: *settings
+    volumes:
+      - ./:/app:ro
+      - type: volume
+        source: search_keys
+        target: /keys
+        read_only: true
+        volume:
+          nocopy: true
+
+  search-nginx:
+    build:
+      context: docker
+      dockerfile: development/nginx/Dockerfile
+    logging: *logging
+    networks: [default]
+    depends_on:
+      search-fpm:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${SEARCH_PORT:-8766}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/doc"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - ./:/app:ro
+
+networks:
+  search-private:
+    internal: true
+
+volumes:
+  search_data:
+  search_keys:
+
+secrets:
+  search_master:
+    file: ${SEARCH_SECRETS_DIR:-${HOME}/.config/restaurant-backend-demos/${COMPOSE_PROJECT_NAME}-meili}/master

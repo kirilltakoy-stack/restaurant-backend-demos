@@ -1,0 +1,200 @@
+name: portfolio-booking
+
+x-app: &app
+  APP_ENV: development
+
+x-postgres: &postgres
+  PGHOST: db
+  PGDATABASE: &database booking
+  PGUSER: booking_app
+  PGPASSWORD_FILE: /run/secrets/app_password
+  PGCONNECT_TIMEOUT: "5"
+
+x-php-build-args: &php-build-args
+  PHP_VERSION: "8.5.14"
+  ALPINE_VERSION: "3.25"
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  nginx:
+    networks: [default]
+    logging: *logging
+    build:
+      context: docker
+      dockerfile: development/nginx/Dockerfile
+    depends_on:
+      php-fpm:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${BOOKING_PORT:-8765}:80"
+    volumes:
+      - ./:/app:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/doc"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  php-fpm:
+    networks: [default, database]
+    logging: *logging
+    build:
+      context: docker
+      dockerfile: development/php-fpm/Dockerfile
+      args: *php-build-args
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    secrets: [app_password]
+    environment:
+      <<: [*app, *postgres]
+      PGAPPNAME: booking-api
+      PGCONNECT_TIMEOUT: "2"
+      # Миграции и консольные команды выполняются без лимитов HTTP-запроса.
+      PGOPTIONS: "-c lock_timeout=2s -c statement_timeout=4s"
+    volumes:
+      - ./:/app:ro
+
+  php-cli:
+    init: true
+    pull_policy: never
+    image: &cli-image ${COMPOSE_PROJECT_NAME}-php-cli
+    secrets: [app_password]
+    networks: [default, database]
+    logging: *logging
+    build:
+      context: docker
+      dockerfile: development/php-cli/Dockerfile
+      args: *php-build-args
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      <<: [*app, *postgres]
+      PGAPPNAME: booking-cli
+    command: ["sh", "docker/development/php-cli/init.sh"]
+    volumes:
+      - ./:/app
+
+  # CLI и миграции используют один образ с разными наборами прав.
+  migrate:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    networks: [database]
+    logging: *logging
+    depends_on:
+      php-cli:
+        condition: service_completed_successfully
+    environment:
+      <<: [*app, *postgres]
+      PGAPPNAME: booking-migrations
+      PGUSER: booking_migrator
+      PGPASSWORD_FILE: /run/secrets/migrator_password
+    secrets: [migrator_password]
+    command: ["php", "bin/console.php", "migrations:migrate", "--no-interaction"]
+    volumes:
+      - ./:/app:ro
+
+  # Постоянный контейнер для проверок и консольных команд.
+  booking-tools:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    secrets: [app_password]
+    networks: [default, database]
+    logging: *logging
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: [*app, *postgres]
+      PGAPPNAME: booking-tools
+      BOOKING_BASE_URL: http://nginx
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./:/app
+
+  # То же для команд, которым нужна роль мигратора. Пароля приложения и доступа к Nginx здесь нет.
+  booking-migration-tools: &migration-tools
+    image: *cli-image
+    pull_policy: never
+    init: true
+    secrets: [migrator_password]
+    networks: [database]
+    logging: *logging
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: [*app, *postgres]
+      PGAPPNAME: booking-migration-tools
+      PGUSER: booking_migrator
+      PGPASSWORD_FILE: /run/secrets/migrator_password
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./:/app:ro
+
+  # Создаёт файлы миграций. От booking-migration-tools отличается только доступом на запись к их каталогу.
+  booking-migration-generator:
+    <<: *migration-tools
+    volumes:
+      - ./:/app:ro
+      - ./src/Infrastructure/Persistence/Migration:/app/src/Infrastructure/Persistence/Migration
+
+  db:
+    image: postgres:17.12-alpine
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - log_min_duration_statement=500ms
+      - -c
+      - log_lock_waits=on
+      - -c
+      - log_parameter_max_length=0
+    networks: [database]
+    logging: *logging
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: *database
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=peer"
+    secrets: [postgres_password, migrator_password, app_password]
+    healthcheck:
+      # Проверяем вход приложения. Смена файла сама по себе не меняет пароль в БД.
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$(cat /run/secrets/app_password)"
+          psql -X -w -h 127.0.0.1 -U booking_app -d "$$POSTGRES_DB" -c 'SELECT 1' >/dev/null
+      interval: 2s
+      timeout: 3s
+      retries: 25
+    volumes:
+      - pgdata_secure:/var/lib/postgresql/data
+      - ./docker/development/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./docker/development/postgres/init.sql:/docker-entrypoint-initdb.d/10-booking.sql:ro
+
+networks:
+  database:
+    internal: true
+
+volumes:
+  # Старый том pgdata остаётся доступен для переноса данных и отката.
+  pgdata_secure:
+
+secrets:
+  postgres_password:
+    file: ${BOOKING_SECRETS_DIR:-${HOME}/.config/restaurant-backend-demos/${COMPOSE_PROJECT_NAME}}/postgres_password
+  migrator_password:
+    file: ${BOOKING_SECRETS_DIR:-${HOME}/.config/restaurant-backend-demos/${COMPOSE_PROJECT_NAME}}/migrator_password
+  app_password:
+    file: ${BOOKING_SECRETS_DIR:-${HOME}/.config/restaurant-backend-demos/${COMPOSE_PROJECT_NAME}}/app_password

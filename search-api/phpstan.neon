@@ -1,0 +1,17 @@
+parameters:
+    level: 10
+
+    paths:
+        - src
+        - config
+        - public
+        - bin
+        - tests
+
+    checkUninitializedProperties: true
+    checkBenevolentUnionTypes: true
+    checkMissingOverrideMethodAttribute: true
+
+    reportPossiblyNonexistentGeneralArrayOffset: true
+    reportPossiblyNonexistentConstantArrayOffset: true
+    reportIgnoresWithoutComments: true

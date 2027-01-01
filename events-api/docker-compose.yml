@@ -1,0 +1,275 @@
+name: portfolio-events
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-php: &php
+  PHP_VERSION: "8.5.14"
+  ALPINE_VERSION: "3.25"
+
+x-database: &database
+  PGHOST: events-db
+  PGDATABASE: events
+  PGUSER: events_app
+  PGPASSWORD_FILE: /run/secrets/events_app_password
+  PGCONNECT_TIMEOUT: "2"
+  PGOPTIONS: "-c lock_timeout=2s -c statement_timeout=4s"
+
+x-broker: &broker
+  RABBITMQ_HOST: events-rabbitmq
+  RABBITMQ_USER: events_app
+  RABBITMQ_PASSWORD_FILE: /run/secrets/events_rabbitmq_password
+
+services:
+  events-nginx:
+    build:
+      context: docker
+      dockerfile: development/nginx/Dockerfile
+    networks: [default]
+    logging: *logging
+    depends_on:
+      events-fpm:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${EVENTS_PORT:-8767}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/doc"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - ./:/app:ro
+
+  events-fpm:
+    build:
+      context: docker
+      dockerfile: development/php-fpm/Dockerfile
+      args: *php
+    networks: [default, events-private]
+    logging: *logging
+    depends_on:
+      events-migrate:
+        condition: service_completed_successfully
+      events-rabbitmq:
+        condition: service_healthy
+    secrets: [events_app_password, events_rabbitmq_password]
+    environment:
+      <<: [*database, *broker]
+      PGAPPNAME: events-api
+    volumes:
+      - ./:/app:ro
+
+  events-cli:
+    build:
+      context: docker
+      dockerfile: development/php-cli/Dockerfile
+      args: *php
+    image: &cli-image ${COMPOSE_PROJECT_NAME}-events-cli
+    pull_policy: never
+    init: true
+    networks: [default, events-private]
+    logging: *logging
+    depends_on:
+      events-db:
+        condition: service_healthy
+    secrets: [events_app_password, events_rabbitmq_password]
+    environment:
+      <<: [*database, *broker]
+      PGAPPNAME: events-cli
+    command: ["sh", "docker/development/php-cli/init.sh"]
+    volumes:
+      - ./:/app
+
+  events-migrate:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    networks: [events-private]
+    logging: *logging
+    depends_on:
+      events-cli:
+        condition: service_completed_successfully
+    secrets: [events_migrator_password]
+    environment:
+      <<: *database
+      PGAPPNAME: events-migrations
+      PGUSER: events_migrator
+      PGPASSWORD_FILE: /run/secrets/events_migrator_password
+      # Миграции выполняются без лимитов приложения.
+      PGOPTIONS: ""
+    command: ["php", "bin/console.php", "migrations:migrate", "--no-interaction"]
+    volumes:
+      - ./:/app:ro
+
+  # Долгоживущий обработчик. После изменения кода его нужно перезапустить: make events-restart.
+  events-consumer:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    networks: [events-private]
+    logging: *logging
+    depends_on:
+      events-migrate:
+        condition: service_completed_successfully
+      events-rabbitmq:
+        condition: service_healthy
+    secrets: [events_app_password, events_rabbitmq_password]
+    environment:
+      <<: [*database, *broker]
+      PGAPPNAME: events-consumer
+    command: ["php", "bin/console.php", "payments:consume"]
+    volumes:
+      - ./:/app:ro
+
+  # Публикует события из таблицы outbox. Можно запустить несколько экземпляров.
+  events-outbox:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    networks: [events-private]
+    logging: *logging
+    depends_on:
+      events-migrate:
+        condition: service_completed_successfully
+      events-rabbitmq:
+        condition: service_healthy
+    secrets: [events_app_password, events_rabbitmq_password]
+    environment:
+      <<: [*database, *broker]
+      PGAPPNAME: events-outbox
+    command: ["php", "bin/console.php", "outbox:send"]
+    volumes:
+      - ./:/app:ro
+
+  # Начисляет баллы по событиям из outbox.
+  events-loyalty:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    networks: [events-private]
+    logging: *logging
+    depends_on:
+      events-migrate:
+        condition: service_completed_successfully
+      events-rabbitmq:
+        condition: service_healthy
+    secrets: [events_app_password, events_rabbitmq_password]
+    environment:
+      <<: [*database, *broker]
+      PGAPPNAME: events-loyalty
+    command: ["php", "bin/console.php", "loyalty:consume"]
+    volumes:
+      - ./:/app:ro
+
+  # Записывает в журнал сообщения демонстрации, попавшие в DLQ. Очередь payments.dlq никто не разбирает автоматически.
+  events-dead-letters:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    networks: [events-private]
+    logging: *logging
+    depends_on:
+      events-migrate:
+        condition: service_completed_successfully
+      events-rabbitmq:
+        condition: service_healthy
+    secrets: [events_app_password, events_rabbitmq_password]
+    environment:
+      <<: [*database, *broker]
+      PGAPPNAME: events-dead-letters
+    command: ["php", "bin/console.php", "demo:record-dead-letters"]
+    volumes:
+      - ./:/app:ro
+
+  # Постоянный контейнер для проверок и консольных команд.
+  events-tools:
+    image: *cli-image
+    pull_policy: never
+    init: true
+    networks: [default, events-private]
+    logging: *logging
+    depends_on:
+      events-migrate:
+        condition: service_completed_successfully
+    secrets: [events_app_password, events_rabbitmq_password]
+    environment:
+      <<: [*database, *broker]
+      PGAPPNAME: events-tools
+      EVENTS_BASE_URL: http://events-nginx
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./:/app
+
+  events-db:
+    image: postgres:17.12-alpine
+    networks: [events-private]
+    logging: *logging
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: events
+      POSTGRES_PASSWORD_FILE: /run/secrets/events_postgres_password
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=peer"
+    secrets: [events_postgres_password, events_migrator_password, events_app_password]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$(cat /run/secrets/events_app_password)"
+          psql -X -w -h 127.0.0.1 -U events_app -d "$$POSTGRES_DB" -c 'SELECT 1' >/dev/null
+      interval: 2s
+      timeout: 3s
+      retries: 25
+    volumes:
+      - events_pgdata:/var/lib/postgresql/data
+      - ./docker/development/postgres/init.sql:/docker-entrypoint-initdb.d/10-events.sql:ro
+
+  events-rabbitmq:
+    image: rabbitmq:4.4.2-alpine
+    # Имя узла входит в путь к данным, поэтому оно должно быть постоянным.
+    hostname: events-rabbitmq
+    # Проверка готовности от root могла бы создать cookie Erlang раньше сервера и сорвать запуск.
+    user: rabbitmq
+    command: ["sh", "/usr/local/bin/start-events-broker"]
+    networks: [events-private]
+    logging: *logging
+    secrets: [events_rabbitmq_password]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - events_rabbitmq:/var/lib/rabbitmq
+      - ./docker/development/rabbitmq/start.sh:/usr/local/bin/start-events-broker:ro
+      - ./docker/development/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/20-events.conf:ro
+      - ./docker/development/rabbitmq/definitions.json:/etc/rabbitmq/definitions.template.json:ro
+
+networks:
+  events-private:
+    internal: true
+
+volumes:
+  events_pgdata:
+  events_rabbitmq:
+
+secrets:
+  events_postgres_password:
+    file: ${EVENTS_SECRETS_DIR:-${HOME}/.config/restaurant-backend-demos/${COMPOSE_PROJECT_NAME}-events}/postgres_password
+  events_migrator_password:
+    file: ${EVENTS_SECRETS_DIR:-${HOME}/.config/restaurant-backend-demos/${COMPOSE_PROJECT_NAME}-events}/migrator_password
+  events_app_password:
+    file: ${EVENTS_SECRETS_DIR:-${HOME}/.config/restaurant-backend-demos/${COMPOSE_PROJECT_NAME}-events}/app_password
+  events_rabbitmq_password:
+    file: ${EVENTS_SECRETS_DIR:-${HOME}/.config/restaurant-backend-demos/${COMPOSE_PROJECT_NAME}-events}/rabbitmq_password

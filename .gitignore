@@ -1,0 +1,15 @@
+**/.idea/
+**/.vscode/
+**/.claude/
+**/vendor/
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.testing
+!**/.env.tests
+**/.phpunit.cache/
+**/.phpunit.result.cache
+**/.php-cs-fixer.cache
+*.log
+*.dump
+.DS_Store

@@ -1,0 +1,18 @@
+# В контекст попадают только перечисленные файлы. Секреты, локальные настройки, vendor и тесты остаются снаружи.
+*
+!composer.json
+!composer.lock
+!bin/*.php
+!config/**/*.php
+!public/*.php
+!src/**/*.php
+!templates/*.html
+!docker/common/nginx/conf.d/default.conf
+!docker/common/php/conf.d/*.ini
+!docker/production/php/*.ini
+!docker/production/php/*.conf
+!docker/common/php/install-extensions.sh
+!docker/production/postgres/*.sql
+!docker/production/rabbitmq/definitions.json
+!docker/development/rabbitmq/start.sh
+!docker/development/rabbitmq/rabbitmq.conf

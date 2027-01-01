@@ -1,0 +1,11 @@
+# Пути отсчитываются от основного docker-compose.yml сервиса.
+services:
+  nginx:
+    volumes:
+      - ../docker/nginx:/etc/nginx/portfolio:ro
+      - ../portfolio-web:/web:ro
+  booking-tools:
+    environment:
+      PORTFOLIO: "1"
+    volumes:
+      - ../portfolio-web:/web:ro

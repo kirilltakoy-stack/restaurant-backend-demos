@@ -1,0 +1,9 @@
+services:
+  search-nginx:
+    ports: !reset []
+  search-tools:
+    environment:
+      SEARCH_BASE_URL: http://nginx
+      PORTFOLIO: "1"
+    volumes:
+      - ../portfolio-web:/web:ro

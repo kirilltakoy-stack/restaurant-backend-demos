@@ -1,0 +1,12 @@
+# Дополняет compose.production.yaml для make retention-check.
+# На машине со многими стендами Docker исчерпывает собственные диапазоны адресов. Здесь они заданы явно
+# и взяты из TEST-NET-3: в настоящих сетях этот диапазон не встречается.
+networks:
+  public:
+    ipam:
+      config:
+        - subnet: 203.0.113.0/28
+  web:
+    ipam:
+      config:
+        - subnet: 203.0.113.16/28

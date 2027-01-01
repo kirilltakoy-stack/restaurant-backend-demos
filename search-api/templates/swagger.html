@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Search API</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/swagger/swagger-ui.css">
+</head>
+<body>
+    <div id="docs"></div>
+    <script src="/swagger/swagger-ui-bundle.js"></script>
+    <script>
+        SwaggerUIBundle({
+            url: window.location.pathname + '?json',
+            dom_id: '#docs',
+            validatorUrl: null
+        });
+    </script>
+</body>
+</html>

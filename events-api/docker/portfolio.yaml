@@ -1,0 +1,10 @@
+# Пути отсчитываются от основного docker-compose.yml сервиса.
+services:
+  events-nginx:
+    ports: !reset []
+  events-tools:
+    environment:
+      EVENTS_BASE_URL: http://nginx
+      PORTFOLIO: "1"
+    volumes:
+      - ../portfolio-web:/web:ro

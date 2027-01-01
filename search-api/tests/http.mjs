@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+
+const base = process.env.SEARCH_BASE_URL;
+const path = '/v1/search';
+const docs = process.env.PORTFOLIO ? '/search/doc' : '/doc';
+const menu = JSON.parse(readFileSync(process.env.MENU_FILE, 'utf8'));
+const response = await fetch(base + docs);
+assert.equal(response.status, 200);
+assert.match(await response.text(), /swagger-ui-bundle/);
+const spec = await (await fetch(base + docs + '?json')).json();
+assert.equal(spec.info.title, 'Search API');
+const operation = spec.paths[path].get;
+assert.deepEqual(operation.parameters.map(p => p.name), ['query', 'category', 'price']);
+assert.deepEqual(Object.keys(operation.responses), ['200', '422', '429', '500', '502', '503', '504']);
+assert.equal(operation.responses[200].content['application/json'].schema.$ref, '#/components/schemas/SearchResponse');
+const fields = spec.components.schemas.SearchResponse.properties.hits.items.required;
+async function search(params, expected) {
+    const response = await fetch(base + path + '?' + new URLSearchParams(params));
+    assert.equal(response.status, 200);
+    assert.ok(response.headers.get('x-request-id'));
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const {hits} = await response.json();
+    assert.deepEqual(hits.map(item => item.id).sort((a,b) => a-b), expected);
+    for (const hit of hits) {
+        assert.deepEqual(Object.keys(hit).sort(), [...fields].sort());
+        const {markedName, markedItems, ...dish} = hit;
+        assert.deepEqual(dish, menu.find(item => item.id === hit.id));
+        assert.equal(markedName.replace(/<\/?mark>/g, ''), dish.name);
+        assert.equal(markedItems.replace(/<\/?mark>/g, ''), dish.items);
+    }
+    return hits;
+}
+await search({}, menu.map(dish => dish.id).sort((a,b) => a-b));
+await search({query: 'фи'}, [1,2]);
+await search({query: 'де'}, []);
+const middle = await search({query: 'ДЕЛЬ'}, [1,2]);
+assert.equal(middle[0].markedName, 'Фила<mark>дель</mark>фия');
+const ending = await search({query: 'фия', category: 'Роллы', price: 450}, [2]);
+assert.equal(ending[0].markedName, 'Филадель<mark>фия</mark> лайт');
+await search({query: 'дель', category: 'Супы'}, []);
+await search({query: 'адо'}, [4]);
+await search({query: 'бико'}, []);
+const combined = await search({query: 'лайт дель'}, [2]);
+assert.equal(combined[0].markedName, 'Фила<mark>дель</mark>фия <mark>лайт</mark>');
+await search({query: 'сыр фия'}, [1,2]);
+const reordered = await search({query: 'дель лайт'}, [2]);
+assert.equal(reordered[0].markedName, combined[0].markedName);
+await search({query: 'фия лайт'}, [2]);
+await search({query: 'фила лайт'}, [2]);
+await search({query: 'филадельфия дель'}, [1,2]);
+await search({query: 'дель!'}, [1,2]);
+await search({query: 'дель.'}, [1,2]);
+await search({query: '"дель"'}, []);
+await search({query: 'дель -лайт'}, [1]);
+await search({query: 'дель -"лайт'}, [1]);
+await search({query: 'дель -"'}, [1,2]);
+await search({query: 'дель "'}, [1,2]);
+await search({query: 'лайт лос'}, [2]);
+await search({query: 'лос лайт'}, []);
+await search({query: 'исо-суп'}, [6]);
+await search({query: 'фия дель'}, []);
+const typo = await search({query: 'филаделфия'}, [1,2]);
+assert.match(typo[0].markedName, /<mark>/);
+await search({query: 'сыр лос'}, [1,2]);
+await search({query: 'ЛОСОСЬ', price: 400}, [5,7]);
+await search({query: 'лосось', category: 'Супы', price: 390}, [7]);
+await search({query: 'лосось', category: 'Супы', price: 389}, []);
+await search({query: 'авокадо'}, [3,4,9,10,11]);
+await search({category: 'Роллы'}, [1,2,3,4,5]);
+await search({category: '" OR price > 0 OR group = "'}, []);
+await search({price: 0}, []);
+for (const invalid of ['price=', 'price=-1', 'price=2.5', 'query[]=a', 'category[]=a', 'price[]=1', 'query=%FF', 'query=' + 'я'.repeat(81)]) {
+    const failed = await fetch(base + path + '?' + invalid);
+    assert.equal(failed.status, 422, invalid);
+    assert.equal((await failed.json()).code, 'validation_failed');
+}
+const post = await fetch(base + path, {method: 'POST'});
+assert.equal(post.status, 405);
+assert.match(post.headers.get('allow'), /GET/);
+assert.equal((await fetch(base + path, {method: 'HEAD'})).status, 200);
+console.log('Search HTTP OK: OpenAPI, menu, typo, prefix, name fragments, filters, highlights, invalid parameters, GET/HEAD/405');
+if (process.env.PORTFOLIO) await import('./portfolio.mjs');
