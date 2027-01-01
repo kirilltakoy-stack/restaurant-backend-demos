@@ -1,0 +1,62 @@
+name: Проверки и ручная выкладка
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Проверки трёх API и сайта
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Получить код
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Запустить отдельный стенд
+        run: make init
+      - name: Проверить стиль, Rector и PHPStan
+        run: make api-check
+      - name: Проверить приложения, миграции, HTTP и сайт
+        run: make test
+      - name: Показать состояние стенда при ошибке
+        if: failure()
+        run: docker compose ps --all
+
+  deploy:
+    name: Выложить проверенный main
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: checks
+    permissions: {}
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Передать серверу идентификатор проверенного коммита
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -eu
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -f "$dir/key" "$dir/known_hosts"; rmdir "$dir"' EXIT
+          printf '%s\n' "${DEPLOY_KEY:?}" > "$dir/key"
+          printf '%s\n' "${DEPLOY_KNOWN_HOSTS:?}" > "$dir/known_hosts"
+          unset DEPLOY_KEY DEPLOY_KNOWN_HOSTS
+          ssh -F /dev/null -i "$dir/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" \
+            -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ServerAliveInterval=15 \
+            "portfolio-deploy@${DEPLOY_HOST:?}" "deploy $GITHUB_SHA"
