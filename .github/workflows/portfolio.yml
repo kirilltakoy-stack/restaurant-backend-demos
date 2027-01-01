@@ -21,7 +21,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Запустить отдельный стенд
-        run: make init
+        run: |
+          # На Linux пользователь app в контейнере не владеет каталогом checkout.
+          mkdir -m 0777 booking-api/vendor search-api/vendor events-api/vendor
+          make init
       - name: Проверить стиль, Rector и PHPStan
         run: make api-check
       - name: Проверить приложения, миграции, HTTP и сайт
