@@ -3,9 +3,18 @@ services:
   nginx:
     volumes:
       - ../docker/nginx:/etc/nginx/portfolio:ro
-      - ../portfolio-web:/web:ro
+      - portfolio-static:/web:ro
   booking-tools:
     environment:
       PORTFOLIO: "1"
     volumes:
-      - ../portfolio-web:/web:ro
+      - portfolio-static:/web:ro
+
+  web-tools:
+    build: ../portfolio-web
+    volumes:
+      - portfolio-static:/app/dist
+    networks: [default]
+
+volumes:
+  portfolio-static:
