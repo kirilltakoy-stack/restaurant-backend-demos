@@ -66,7 +66,7 @@ if (portfolio) {
 
 const assets = ['/doc', '/swagger/swagger-ui-bundle.js', '/swagger/swagger-ui.css'];
 if (portfolio) assets.push('/menu.json', '/assets/stack.svg', ...['base', 'portfolio', 'demos'].map(name => '/css/' + name + '.css'),
-    ...['main', 'page', 'booking', 'search', 'events'].map(name => '/js/' + name + '.js'));
+    '/js/main.js');
 for (const resource of assets) {
     const response = await get(resource, 200);
     const text = await response.text();

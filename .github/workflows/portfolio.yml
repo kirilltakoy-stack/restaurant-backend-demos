@@ -27,7 +27,7 @@ jobs:
           make init
       - name: Проверить стиль, Rector и PHPStan
         run: make api-check
-      - name: Проверить приложения, миграции, HTTP и сайт
+      - name: Проверить приложения, миграции, HTTP, типы и компоненты Vue
         run: make test
       - name: Показать состояние стенда при ошибке
         if: failure()

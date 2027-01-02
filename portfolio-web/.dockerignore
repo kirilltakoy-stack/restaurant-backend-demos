@@ -1,0 +1,14 @@
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!vite.config.ts
+!build.mjs
+!index.html
+!menu.json
+!robots.txt
+!sitemap.xml
+!src/
+!tests/
+!css/
+!assets/

@@ -16,6 +16,5 @@ if [ "$mode" = all ] || [ "$mode" = test ]; then
     composer test -- --colors=never
 fi
 if [ "$mode" != quality ]; then
-    # Флаг нужен проверке сайта: она загружает его модули в отдельный контекст.
-    node --experimental-vm-modules --disable-warning=ExperimentalWarning tests/http.mjs
+    node tests/http.mjs
 fi

@@ -80,4 +80,3 @@ assert.equal(post.status, 405);
 assert.match(post.headers.get('allow'), /GET/);
 assert.equal((await fetch(base + path, {method: 'HEAD'})).status, 200);
 console.log('Search HTTP OK: OpenAPI, menu, typo, prefix, name fragments, filters, highlights, invalid parameters, GET/HEAD/405');
-if (process.env.PORTFOLIO) await import('./portfolio.mjs');

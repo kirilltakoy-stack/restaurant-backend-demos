@@ -45,4 +45,3 @@ assert.equal((await post('/v1/events', 'application/xml', xml)).status, portfoli
 assert.equal((await post('/v1/events', 'application/xml', '<!DOCTYPE OrderPaid>' + xml)).status, portfolio ? 404 : 422);
 assert.equal((await fetch(base + '/v1/runs/1')).status, 422);
 console.log('HTTP OK: docs, one payment with two deliveries, ' + (portfolio ? 'internal routes are closed.' : 'health, XML notification.'));
-if (portfolio) await import('./portfolio.mjs');

@@ -18,8 +18,6 @@ fi
 if [ "$mode" != quality ]; then
     if [ -n "${PORTFOLIO:-}" ]; then
         test -f /web/index.html
-        # Флаг нужен, чтобы загрузить модули сайта в отдельный контекст.
-        node --experimental-vm-modules --disable-warning=ExperimentalWarning tests/portfolio.mjs
     fi
     node tests/parallel.mjs
 fi
